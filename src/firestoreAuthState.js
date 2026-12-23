@@ -20,6 +20,24 @@ const deserialize = (value) => JSON.parse(JSON.stringify(value), BufferJSON.revi
 const keyDocId = (type, id) => `${type}--${id}`.replace(/\//g, "__");
 
 /**
+ * Whether the login is really being kept, for /health and the app's banner.
+ *
+ * A session that reads fine but never writes looks healthy until the host
+ * restarts — then the number is logged out and every campaign stops until
+ * somebody scans a QR code. That has to be visible before the restart.
+ *
+ *   restored   this start found a finished login in Firebase
+ *   saved      the last write of the login succeeded (null: none tried yet)
+ *   saveError  why the last write failed, in words
+ */
+export const sessionHealth = { id: SESSION_ID, restored: false, saved: null, saveError: null, savedAt: null };
+
+function noteSaveFailure(err) {
+  sessionHealth.saved = false;
+  sessionHealth.saveError = err?.message || String(err);
+}
+
+/**
  * Same shape Baileys' own useMultiFileAuthState returns — { state, saveCreds }
  * — just backed by Firestore instead of local files, so the session survives
  * a host restart/redeploy with no local disk to lose (Render free tier wipes
@@ -32,6 +50,7 @@ export async function useFirestoreAuthState() {
 
   const credsSnap = await credsRef.get();
   const creds = credsSnap.exists ? deserialize(credsSnap.data().json) : initAuthCreds();
+  sessionHealth.restored = Boolean(credsSnap.exists && creds.me?.id);
 
   const rawKeyStore = {
     async get(type, ids) {
@@ -57,12 +76,28 @@ export async function useFirestoreAuthState() {
           if (value) batch.set(ref, { json: serialize(value) });
           else batch.delete(ref);
         }
-        await batch.commit();
+        try {
+          await batch.commit();
+        } catch (err) {
+          noteSaveFailure(err);
+          throw err;
+        }
       }
     },
   };
 
-  const saveCreds = () => credsRef.set({ json: serialize(creds) });
+  const saveCreds = () =>
+    credsRef.set({ json: serialize(creds) }).then(
+      () => {
+        sessionHealth.saved = true;
+        sessionHealth.saveError = null;
+        sessionHealth.savedAt = Date.now();
+      },
+      (err) => {
+        noteSaveFailure(err);
+        throw err;
+      },
+    );
 
   return {
     state: {

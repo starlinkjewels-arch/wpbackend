@@ -9,6 +9,7 @@ import { seedTemplatesIfEmpty } from "./data/templates.js";
 import { startRunner } from "./engine/runner.js";
 import { startInbound } from "./engine/inbound.js";
 import { startTracking } from "./engine/tracking.js";
+import { startKeepAwake, setupWarnings, hostingReport } from "./hosting.js";
 
 const PORT = process.env.PORT || 3000;
 const app = express();
@@ -42,14 +43,17 @@ function requireApiKey(req, res, next) {
 // why the service is not connected when there is a reason, because the
 // alternative is reading a host's log to find one line of cause under sixty
 // lines of gRPC stack.
-app.get("/health", (_req, res) =>
+app.get("/health", (_req, res) => {
+  const warnings = setupWarnings();
   res.json({
     ok: !wa.state.lastError,
     status: wa.state.status,
     ...(wa.state.halted ? { halted: true } : null),
     ...(wa.state.lastError ? { error: wa.state.lastError } : null),
-  }),
-);
+    ...hostingReport(),
+    ...(warnings.length ? { warnings } : null),
+  });
+});
 
 // Poll this from the AIM Settings > "Link WhatsApp" screen while status is
 // "qr", then stop once it flips to "connected".
@@ -219,9 +223,11 @@ startInbound();
 startTracking();
 bootData();
 wa.startSafely();
-const server = app.listen(PORT, () =>
-  console.log(`WhatsApp server listening on http://localhost:${PORT}`),
-);
+const server = app.listen(PORT, () => {
+  console.log(`WhatsApp server listening on http://localhost:${PORT}`);
+  startKeepAwake();
+  for (const w of setupWarnings()) console.warn(`[setup] ${w}`);
+});
 
 /* A host replacing this process sends SIGTERM and then waits. Closing the
    WhatsApp socket deliberately tells WhatsApp this device is going away,

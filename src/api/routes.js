@@ -31,6 +31,7 @@ import { dailyCap } from "../engine/rules.js";
 import { renderMessage, varsForContact, missingVarCounts, BUILT_IN_VARS } from "../engine/personalize.js";
 import { estimateDurationMs, SPEEDS } from "../engine/rules.js";
 import { formatPhone } from "../phone.js";
+import { setupWarnings } from "../hosting.js";
 import * as L from "../data/leadLinks.js";
 import { leadBoard, setLead } from "../engine/leads.js";
 import { totalSavings, campaignSavings, MARKETING_RATES, DEFAULT_RATE, RATES_AS_OF, USD_INR } from "../engine/savings.js";
@@ -123,6 +124,7 @@ api.get("/status", (_req, res) => {
     dailyLimit: settings ? dailyCap(settings).limit : null,
     warmupDay: settings ? dailyCap(settings).day : null,
     businessName: settings?.businessName ?? "",
+    warnings: setupWarnings(),
   });
 });
 
