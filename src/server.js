@@ -94,6 +94,7 @@ const SEND_STATUS = {
   IN_FLIGHT: 409, // the same bill is mid-send — do not send a second copy
   BAD_REQUEST: 400,
   NOT_ON_WHATSAPP: 422, // a real answer about the number: no retry will fix it
+  SEND_FAILED: 502, // WhatsApp itself refused or failed; the reason is in the message
 };
 
 app.post("/send", requireApiKey, async (req, res) => {

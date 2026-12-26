@@ -644,6 +644,32 @@ export async function sendMessage({ phone, jid: directJid, message, pdfBase64, f
         console.error("[whatsapp] could not release the send claim:", e.message),
       );
     }
-    throw err;
+    throw explainSendFailure(err);
   }
+}
+
+/**
+ * A failure from inside the WhatsApp library (or the session store under it)
+ * carries no code of ours, and the API used to turn that into "Something went
+ * wrong" — which tells nobody what to do. Give it a code, a status and a
+ * sentence, and keep the library's own words for whoever has to fix it.
+ */
+export function explainSendFailure(err) {
+  if (err?.code && typeof err.code === "string") return err; // already ours
+  const detail = String(err?.message || err || "unknown error").slice(0, 240);
+  const libStatus = err?.output?.statusCode;
+  console.error("[whatsapp] send failed inside WhatsApp:", err?.stack || err);
+  let message;
+  if (libStatus === 428 || libStatus === 408 || /connection closed|timed out/i.test(detail)) {
+    message = "The connection to WhatsApp dropped while sending — wait a few seconds and try again.";
+  } else if (/no sessions|session/i.test(detail)) {
+    message = "WhatsApp could not set up a secure chat with this number. Try again in a minute; if it keeps failing, disconnect and scan the QR code again.";
+  } else {
+    message = "WhatsApp did not accept this message.";
+  }
+  const out = new Error(`${message} (Details: ${detail})`);
+  out.code = "SEND_FAILED";
+  out.status = 502;
+  out.cause = err;
+  return out;
 }

@@ -55,7 +55,13 @@ const h = (fn) => async (req, res) => {
   } catch (err) {
     const status = err.status ?? (err.code === "NOT_CONNECTED" ? 409 : err.code === "NOT_ON_WHATSAPP" ? 422 : 500);
     if (status >= 500) console.error(`[api] ${req.method} ${req.path} failed:`, err);
-    res.status(status).json({ error: status >= 500 && !err.code ? "Something went wrong — please try again" : err.message, code: err.code ?? null });
+    // Only signed-in staff reach these routes, so the real cause is shown:
+    // "Something went wrong" alone gave nobody anything to act on.
+    const detail = String(err?.message || err || "").slice(0, 240);
+    res.status(status).json({
+      error: status >= 500 && !err.code ? `Something went wrong — please try again. (Details: ${detail || "unknown error"})` : err.message,
+      code: err.code ?? null,
+    });
   }
 };
 
