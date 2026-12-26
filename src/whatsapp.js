@@ -1,6 +1,6 @@
 import P from "pino";
 import QRCode from "qrcode";
-import makeWASocket, { fetchLatestBaileysVersion, normalizeMessageContent } from "@whiskeysockets/baileys";
+import makeWASocket, { fetchLatestBaileysVersion, normalizeMessageContent, USyncQuery, USyncUser } from "@whiskeysockets/baileys";
 import { useFirestoreAuthState, clearSession } from "./firestoreAuthState.js";
 import { DATABASE_ID, getProjectId } from "./firebaseAdmin.js";
 import { claimsDb } from "./store/claimsDb.js";
@@ -309,10 +309,28 @@ export async function postStatus({ text, media, caption, jids, backgroundColor =
   return { messageId: sent?.key?.id ?? null };
 }
 
+/**
+ * Is this number on WhatsApp, and what is its chat address?
+ *
+ * Not sock.onWhatsApp(): in this Baileys line it also asks for the number's
+ * LID in the same request, and WhatsApp now rejects that combination with
+ * "bad-request" — which failed every send to a number. This is the query the
+ * current Baileys (7.x) sends: the contact check alone.
+ *
+ * @returns {Promise<{exists: boolean, jid: string|null}>}
+ */
+export async function lookupNumber(sock, jid) {
+  const phone = `+${String(jid).replace("+", "").split("@")[0].split(":")[0]}`;
+  const query = new USyncQuery().withContactProtocol().withUser(new USyncUser().withPhone(phone));
+  const result = await sock.executeUSyncQuery(query);
+  const hit = result?.list?.find((a) => a.contact);
+  return { exists: Boolean(hit), jid: hit?.id ?? null };
+}
+
 export async function checkNumber(phone) {
   if (state.status !== "connected" || !state.sock) throw fail("WhatsApp not connected", "NOT_CONNECTED");
-  const [known] = (await state.sock.onWhatsApp(toJid(phone))) ?? [];
-  return Boolean(known?.exists);
+  const { exists } = await lookupNumber(state.sock, toJid(phone));
+  return exists;
 }
 
 function emitIncoming(entry) {
@@ -596,14 +614,22 @@ export async function sendMessage({ phone, jid: directJid, message, pdfBase64, f
          black hole that looks exactly like success. Shops keep landlines and
          mistyped numbers in their party records, so this is not rare. Asked once,
          here, so the answer is a sentence the counter can act on. */
-      const [known] = (await state.sock.onWhatsApp(jid)) ?? [];
-      if (!known?.exists) {
+      let known = null;
+      try {
+        known = await lookupNumber(state.sock, jid);
+      } catch (err) {
+        /* The check is a safeguard, not part of sending. If WhatsApp will not
+           answer it, send anyway rather than fail a message that may well
+           go through — but say so in the log. */
+        console.warn(`[whatsapp] could not check the number first (${err?.message}) — sending anyway`);
+      }
+      if (known && !known.exists) {
         throw fail(
           `${phone} is not on WhatsApp — check the number saved for this party`,
           "NOT_ON_WHATSAPP",
         );
       }
-      target = known.jid ?? jid;
+      target = known?.jid ?? jid;
     }
 
     /* "typing…" for a moment first, as a person would show. A chat-state
