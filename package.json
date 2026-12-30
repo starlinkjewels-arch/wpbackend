@@ -12,7 +12,7 @@
     "test": "node test/failures.test.js && node test/app.test.js"
   },
   "dependencies": {
-    "@whiskeysockets/baileys": "^6.7.9",
+    "@whiskeysockets/baileys": "^7.3.1",
     "express": "^4.21.1",
     "firebase-admin": "^13.0.1",
     "libphonenumber-js": "^1.13.14",
