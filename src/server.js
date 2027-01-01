@@ -6,6 +6,7 @@ import { api } from "./api/routes.js";
 import { DEMO_MODE, STORE_KIND, getStore } from "./store/index.js";
 import { loadAll, dataState } from "./data/collections.js";
 import { seedTemplatesIfEmpty } from "./data/templates.js";
+import { applySafeModeOnce } from "./data/settings.js";
 import { startRunner } from "./engine/runner.js";
 import { startInbound } from "./engine/inbound.js";
 import { startTracking } from "./engine/tracking.js";
@@ -207,6 +208,7 @@ async function bootData(attempt = 0) {
   try {
     await loadAll();
     await seedTemplatesIfEmpty();
+    await applySafeModeOnce().catch((err) => console.error("[safety] could not switch Safe mode on:", err.message));
     if (DEMO_MODE) await (await import("./demoSeed.js")).seedDemo();
     startRunner();
     console.log("[data] loaded — campaign runner started");

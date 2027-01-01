@@ -25,7 +25,7 @@ import { renderMessage, varsForContact } from "./personalize.js";
 import { inWindow, isOpen, nextOpen, dailyCap, randomGapMs, localParts } from "./rules.js";
 import { timezoneFor, weekendFor } from "./timezones.js";
 import { rememberSend } from "./tracking.js";
-import { sentToday, bump } from "../data/stats.js";
+import { sentToday, bump, getDay, todayKey } from "../data/stats.js";
 import { getMedia } from "../data/media.js";
 import { logMessage } from "../data/inbox.js";
 import { getDraft, setDraft, messageHash, draftUsable } from "../data/aiDrafts.js";
@@ -163,20 +163,41 @@ async function step(now) {
   const entry = await R.loadRecipients(active.id, active.chunkCount);
   if (!R.nextPending(entry)) return finish(active.id, entry);
 
+  /* Safe mode: clients replying STOP to this campaign means it is landing as
+     spam. Stop before WhatsApp notices. Counted from the last resume, so
+     pressing Resume is a real choice to go on, not an instant re-pause. */
+  const op = settings.safety?.optOutPause;
+  if (op?.enabled) {
+    const stops = R.countStatuses(entry).optedOut - (active.optOutsAtResume ?? 0);
+    if (stops >= op.after) {
+      return pause(active.id, `Paused for safety: ${stops} clients replied STOP to this campaign. Check the message is useful to them before you resume.`);
+    }
+  }
+
+  /* Safe mode: today's first messages to new clients are used up. Clients we
+     already chat with can still be sent to; new ones wait for tomorrow. */
+  const capHit = firstContactCapHit(settings, now);
+  const allowedToday = (r) => !capHit || r.k === "g" || !isNewClient(contacts.get(r.p));
+  const capReason = `Today's limit of ${settings.safety?.firstContact?.limit} first messages to new clients reached — the rest go tomorrow`;
+
   let next;
   if (local) {
     /* The first client for whom it is office hours right now. Nobody? Then
        wait for whichever of their zones opens first. */
     const zone = zoneCache(settings);
     next = R.nextPendingWhere(entry, (r) => {
+      if (!allowedToday(r)) return false;
       const z = zone(r.p);
       return isOpen(now, settings.window, z.tz, z.weekend);
     });
+    if (!next && capHit && !R.nextPendingWhere(entry, allowedToday)) {
+      return wait(active.id, "first-contact", capReason, tomorrowAt(now, settings));
+    }
     if (!next) {
       let soonest = Infinity;
       const seen = new Set();
       for (const r of R.allRecipients(entry)) {
-        if (r.s !== "pending") continue;
+        if (r.s !== "pending" || !allowedToday(r)) continue;
         const z = zone(r.p);
         const k = `${z.tz}|${z.weekend}`;
         if (seen.has(k)) continue;
@@ -186,9 +207,31 @@ async function step(now) {
       return wait(active.id, "local", "Waiting for clients' office hours in their own time zones", Number.isFinite(soonest) ? soonest : undefined);
     }
   } else {
-    next = R.nextPending(entry);
+    next = capHit ? R.nextPendingWhere(entry, allowedToday) : R.nextPending(entry);
+    if (!next) return wait(active.id, "first-contact", capReason, tomorrowAt(now, settings));
   }
   await sendOne(active, entry, next, settings);
+}
+
+/**
+ * Someone who has never chatted with this number: never wrote to us, never got
+ * a campaign or an inbox message from us. A first message to a stranger is
+ * what gets reported as spam, so Safe mode caps these separately.
+ */
+export function isNewClient(contact) {
+  return Boolean(contact) && !contact.lastInboundAt && !contact.lastCampaignAt && !contact.lastMessageAt;
+}
+
+/** Today's first messages to new clients have reached Safe mode's cap. */
+function firstContactCapHit(settings, now) {
+  const fc = settings.safety?.firstContact;
+  return Boolean(fc?.enabled) && getDay(todayKey(now)).firstContacts >= fc.limit;
+}
+
+/** Midnight tonight in the business's own time zone. */
+function tomorrowAt(now, settings) {
+  const { minutes } = localParts(now, settings.timezone);
+  return now - (now % 60000) + (1440 - minutes) * 60000;
 }
 
 /** A client's time zone and weekend, remembered for one pass of the loop. */
@@ -334,6 +377,7 @@ async function sendOne(c, entry, handle, settings) {
   }
 
   const { text, note } = await messageFor(c, contact, settings);
+  const firstTime = isNewClient(contact);
   try {
     const res = await wa.sendMessage({
       phone: contact.phone,
@@ -346,6 +390,7 @@ async function sendOne(c, entry, handle, settings) {
     R.updateRecipient(entry, handle, { s: "sent", t: Date.now(), m: res.messageId ?? null, ...(warn ? { e: warn } : null) });
     consecutiveErrors = 0;
     await bump("sent");
+    if (firstTime) await bump("firstContacts");
     await contacts.patch(contact.id, {
       waStatus: "valid",
       lastCampaignAt: now,
@@ -442,7 +487,10 @@ export async function resumeCampaign(id) {
     // Paused before its time came: back to waiting for that time.
     return campaigns.patch(id, { status: "scheduled", pausedReason: null, updatedAt: Date.now() });
   }
-  return campaigns.patch(id, { status: "queued", scheduledAt: Math.min(c.scheduledAt ?? Date.now(), Date.now()), pausedReason: null, updatedAt: Date.now() });
+  return campaigns.patch(id, {
+    status: "queued", scheduledAt: Math.min(c.scheduledAt ?? Date.now(), Date.now()), pausedReason: null, updatedAt: Date.now(),
+    optOutsAtResume: c.stats?.optedOut ?? 0,
+  });
 }
 
 export async function cancelCampaign(id) {
@@ -466,6 +514,7 @@ export async function retryFailed(id) {
   await R.flush(id);
   await campaigns.patch(id, {
     status: "queued", scheduledAt: Date.now(), stats: R.countStatuses(entry), finishedAt: null, pausedReason: null, updatedAt: Date.now(),
+    optOutsAtResume: R.countStatuses(entry).optedOut,
   });
   return { count };
 }

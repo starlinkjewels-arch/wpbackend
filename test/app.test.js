@@ -98,7 +98,12 @@ function assert(ok, what) {
 
 /* ══════ Data: import, audience, campaigns ═════════════════════════════ */
 await loadAll();
-await updateSettings({ window: { enabled: false }, dailyLimit: 1000, autoReply: { enabled: false } });
+// The blocks below test one rule at a time; Safe mode's guards get their own block.
+await updateSettings({
+  window: { enabled: false }, dailyLimit: 1000, autoReply: { enabled: false },
+  warmup: { enabled: false }, engagement: { skipIgnored: false },
+  safety: { firstContact: { enabled: false }, optOutPause: { enabled: false } },
+});
 timing.replyDelayMs = () => 0;
 wa.state.status = "connected";
 wa.state.phone = "919876543210";
@@ -669,6 +674,66 @@ async function drain(id, max = 50) {
   assert([a, b].filter((r) => r.state === "claimed").length === 1, "with local data, two simultaneous sends of one message: one wins");
   await completeSend(db, "c_x_1", { messageId: "M" }, 2);
   assert((await claimSend(db, "c_x_1", 3)).state === "done", "and a retry after it went out is answered, not resent");
+}
+
+/* ══════ Safe mode: keeping the number from being banned ═══════════════ */
+{
+  const S = await import("../src/data/settings.js");
+  const { getDay, todayKey } = await import("../src/data/stats.js");
+
+  // The switch.
+  assert(!S.safeModeStatus().on, "with its guards off, Safe mode says so");
+  await S.applySafeMode();
+  let st = S.safeModeStatus();
+  const s = getSettings();
+  assert(st.on && st.onCount === st.total, "one button turns every protection on — " + JSON.stringify(st.items.filter((i) => !i.on)));
+  assert(s.warmup.enabled && s.warmup.startedAt && s.warmup.startLimit === 20, "warm-up starts at 20 a day from today");
+  assert(s.window.clientLocal && s.engagement.skipIgnored && s.minDelay >= 12, "client hours, skip-ignored and a natural gap are on");
+  assert((await S.applySafeModeOnce()) === false, "the once-per-install switch does not run again");
+  await updateSettings({ safeModeVersion: 0, safety: { firstContact: { limit: 10 } } });
+  assert((await S.applySafeModeOnce()) === true && getSettings().safety.firstContact.limit === 10, "an older install gets it once, keeping a limit it set lower");
+
+  // The rest of this block tests each guard on its own.
+  const solo = (safety) => updateSettings({
+    window: { enabled: false }, warmup: { enabled: false }, engagement: { skipIgnored: false },
+    restBreak: { enabled: false }, typing: { enabled: false }, dailyLimit: 1000, safety,
+  });
+
+  // First messages to new clients: capped; existing chats still go out.
+  const already = getDay(todayKey()).firstContacts;
+  await solo({ firstContact: { enabled: true, limit: already + 2 }, optOutPause: { enabled: false } });
+  for (let i = 0; i < 4; i += 1) await C.createContact({ phone: `+44 7700 90010${i}`, name: `New ${i}`, tags: ["SafeNew"] });
+  const known = await C.createContact({ phone: "+44 7700 900109", name: "Known", tags: ["SafeNew"] });
+  await contacts.patch(known.id, { lastInboundAt: Date.now() - 86400000 });
+  assert(R.isNewClient(contacts.get("447700900100")) && !R.isNewClient(contacts.get(known.id)), "a client who has written to us is not new");
+  const fc = await Camp.createCampaign({ message: "Hello {{first_name}}", audience: { mode: "tags", tags: ["SafeNew"] }, action: "schedule" });
+  let got = await drain(fc.id, 20);
+  assert(got.status === "running" && got.stats.sent === 3 && got.stats.pending === 2, "only today's allowance of new clients is messaged, plus the one we already know — " + JSON.stringify(got.stats));
+  assert(R.runner.waiting?.code === "first-contact" && /first messages to new clients/.test(R.runner.waiting.reason), "and the page says why the rest wait for tomorrow");
+  assert(getDay(todayKey()).firstContacts === already + 2, "first messages are counted for the day");
+  await solo({ firstContact: { enabled: false }, optOutPause: { enabled: false } });
+  got = await drain(fc.id, 20);
+  assert(got.status === "completed" && got.stats.sent === 5, "with the cap off, the rest go out");
+
+  // STOP replies pause the campaign.
+  await solo({ firstContact: { enabled: false }, optOutPause: { enabled: true, after: 2 } });
+  for (let i = 0; i < 5; i += 1) await C.createContact({ phone: `+44 7700 90020${i}`, name: `Stopper ${i}`, tags: ["SafeStop"] });
+  const oc = await Camp.createCampaign({ message: "Offer for {{first_name}}", audience: { mode: "tags", tags: ["SafeStop"] }, action: "schedule" });
+  for (let i = 0; i < 3; i += 1) {
+    R.runner.nextSendAt = 0;
+    await R.runOnce();
+  }
+  const sentTo = (await R.getRecipients(oc.id, { status: "sent" })).items.map((r) => r.phone);
+  assert(sentTo.length >= 2, "the campaign has started sending — " + sentTo.length);
+  for (const [i, p] of sentTo.slice(0, 2).entries()) {
+    await handleIncoming({ jid: `${p}@s.whatsapp.net`, phone: p, id: `SAFESTOP${i}`, fromMe: false, pushName: null, text: "STOP", timestamp: Date.now() });
+  }
+  got = await drain(oc.id, 5);
+  assert(got.status === "paused" && /Paused for safety: 2 clients replied STOP/.test(got.pausedReason ?? ""), "two STOPs pause the campaign, with the reason — " + got.pausedReason);
+  await R.resumeCampaign(oc.id);
+  got = await drain(oc.id, 20);
+  assert(got.status === "completed", "Resume goes on — the STOPs already seen do not pause it again — " + got.status + " " + got.pausedReason);
+  assert(got.stats.optedOut === 2 && got.stats.skipped === 0, "and those who said STOP were never sent more — " + JSON.stringify(got.stats));
 }
 
 console.log(`\n  ${passed} passed, ${failures.length} failed`);

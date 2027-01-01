@@ -57,6 +57,11 @@ export function accountHealth(now = Date.now()) {
   if (!settings.restBreak.enabled) add("warn", "No safety breaks", "Turn safety breaks on in Settings → Sending safety.");
   if (settings.dailyLimit > 500) add("warn", `Daily limit is ${settings.dailyLimit}`, "Above 300–500 a day the risk of a ban rises quickly for a normal WhatsApp number.");
   if (settings.minDelay < 8) add("warn", "Messages go out very fast", "Use at least 8–10 seconds between messages.");
+  if (!settings.warmup.enabled) add("warn", "Warm-up is off", "A new or newly linked number should start with about 20 a day. Turn on Safe mode in Settings.");
+  if (!settings.safety.firstContact.enabled) add("warn", "No limit on first messages to new clients", "Messages to people who never chatted with you get reported most. Turn on Safe mode in Settings.");
+  if (!settings.safety.optOutPause.enabled) add("warn", "Campaigns keep going when clients reply STOP", "Turn on Safe mode so a campaign pauses when people start opting out.");
+  if (!settings.engagement.skipIgnored) add("warn", "Clients who never reply still get every campaign", "Turn on Safe mode to skip clients who ignored the last few campaigns.");
+  if (settings.window.enabled && !settings.window.clientLocal) add("warn", "Sending hours follow your clock, not your clients'", "Turn on Safe mode so clients abroad get messages in their own office hours.");
 
   const verdict = checks.some((c) => c.level === "bad") ? "risk" : checks.length ? "watch" : "good";
   return { verdict, totals: t, rates, unanswered, ignoring, cap: dailyCap(settings, now), checks };

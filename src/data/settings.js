@@ -21,7 +21,21 @@ export const DEFAULTS = {
   window: { enabled: true, start: "09:00", end: "21:00", clientLocal: false, skipWeekends: false },
   /* A new number sends a little on day one and a little more each day, up to
      dailyLimit. The most reliable protection against a ban on a fresh number. */
-  warmup: { enabled: false, startLimit: 30, step: 20, startedAt: null },
+  warmup: { enabled: true, startLimit: 20, step: 10, startedAt: null },
+  /* Safe mode's own guards, on top of the ones above.
+     firstContact: a separate, lower daily cap on first messages to people who
+       have never chatted with this number. Messages to strangers who never
+       saved the number are what WhatsApp reports and bans fastest; replies to
+       existing chats do not count.
+     optOutPause: stop a campaign once this many of its clients reply STOP —
+       a sign the message is landing as spam, long before WhatsApp acts. */
+  safety: {
+    firstContact: { enabled: true, limit: 40 },
+    optOutPause: { enabled: true, after: 3 },
+  },
+  /* Bumped when Safe mode's recommended settings are applied to an existing
+     install, so that happens once, not on every start. */
+  safeModeVersion: 0,
   /* A few minutes' break after every so many messages — the "safety pause"
      every serious bulk tool has. A person does not send 300 messages in one
      unbroken stream. */
@@ -31,7 +45,7 @@ export const DEFAULTS = {
   /* WhatsApp now caps messages each month to people who never answer. Leaving
      out clients who ignored the last few campaigns keeps the number clear of
      it, and keeps reply rates — which WhatsApp watches — healthy. */
-  engagement: { skipIgnored: false, ignoredAfter: 3 },
+  engagement: { skipIgnored: true, ignoredAfter: 3 },
   autoAddInbound: true,
   inboundTag: "Inquiry",
   optOut: {
@@ -121,6 +135,8 @@ export function sanitize(input = {}, base = DEFAULTS) {
       maxMinutes: clampInt(s.restBreak?.maxMinutes, 1, 180, base.restBreak?.maxMinutes ?? DEFAULTS.restBreak.maxMinutes),
     },
     typing: { enabled: Boolean(s.typing?.enabled ?? base.typing?.enabled ?? true) },
+    safety: sanitizeSafety(s.safety, base.safety ?? DEFAULTS.safety),
+    safeModeVersion: clampInt(s.safeModeVersion, 0, 1000, base.safeModeVersion ?? 0),
     engagement: {
       skipIgnored: Boolean(s.engagement?.skipIgnored ?? base.engagement?.skipIgnored ?? false),
       ignoredAfter: clampInt(s.engagement?.ignoredAfter, 1, 20, base.engagement?.ignoredAfter ?? DEFAULTS.engagement.ignoredAfter),
@@ -155,6 +171,22 @@ export function sanitize(input = {}, base = DEFAULTS) {
     [out.restBreak.minMinutes, out.restBreak.maxMinutes] = [out.restBreak.maxMinutes, out.restBreak.minMinutes];
   }
   return out;
+}
+
+/* Saved before Safe mode existed: every field falls back on its own. */
+function sanitizeSafety(a = {}, base = DEFAULTS.safety) {
+  const fc = a?.firstContact ?? {};
+  const op = a?.optOutPause ?? {};
+  return {
+    firstContact: {
+      enabled: Boolean(fc.enabled ?? base.firstContact?.enabled ?? true),
+      limit: clampInt(fc.limit, 1, 1000, base.firstContact?.limit ?? DEFAULTS.safety.firstContact.limit),
+    },
+    optOutPause: {
+      enabled: Boolean(op.enabled ?? base.optOutPause?.enabled ?? true),
+      after: clampInt(op.after, 1, 100, base.optOutPause?.after ?? DEFAULTS.safety.optOutPause.after),
+    },
+  };
 }
 
 /* A settings document saved before AI existed has no `ai` at all, and one
@@ -237,6 +269,10 @@ export async function updateSettings(patch) {
     restBreak: { ...current.restBreak, ...(patch.restBreak ?? {}) },
     typing: { ...current.typing, ...(patch.typing ?? {}) },
     engagement: { ...current.engagement, ...(patch.engagement ?? {}) },
+    safety: {
+      firstContact: { ...current.safety.firstContact, ...(patch.safety?.firstContact ?? {}) },
+      optOutPause: { ...current.safety.optOutPause, ...(patch.safety?.optOutPause ?? {}) },
+    },
     optOut: { ...current.optOut, ...(patch.optOut ?? {}) },
     autoReply: { ...current.autoReply, ...(patch.autoReply ?? {}) },
     leadRadar: { ...current.leadRadar, ...(patch.leadRadar ?? {}) },
@@ -245,4 +281,60 @@ export async function updateSettings(patch) {
   const next = sanitize(merged, current);
   await settingsCol.put("app", next);
   return next;
+}
+
+/* ── Safe mode ────────────────────────────────────────────────────────────
+   The protections that matter most for not getting the number banned, as one
+   switch. WhatsApp publishes no thresholds; these follow what bulk-sending
+   guides agree on (start small on a new number, cap first messages to
+   strangers, skip people who never answer, send in their office hours, stop
+   when people reply STOP). Nothing here can guarantee a number is never
+   banned — it keeps the number looking like a careful person. */
+export const SAFE_MODE_VERSION = 1;
+const SAFE_MIN_DELAY = 12;
+
+/** Each protection, and whether it is on right now — for the Settings card. */
+export function safeModeStatus(settings = getSettings()) {
+  const s = settings;
+  const items = [
+    { key: "warmup", label: "Warm-up: start small, a little more each day", on: s.warmup.enabled },
+    { key: "firstContact", label: `At most ${s.safety.firstContact.limit} first messages a day to new clients`, on: s.safety.firstContact.enabled },
+    { key: "optOutPause", label: `Pause a campaign after ${s.safety.optOutPause.after} STOP replies`, on: s.safety.optOutPause.enabled },
+    { key: "skipIgnored", label: `Skip clients who ignored the last ${s.engagement.ignoredAfter} campaigns`, on: s.engagement.skipIgnored },
+    { key: "clientHours", label: "Send only in each client's own office hours", on: s.window.enabled && s.window.clientLocal },
+    { key: "breaks", label: "Safety breaks, typing… and a natural gap between messages", on: s.restBreak.enabled && s.typing.enabled && s.minDelay >= SAFE_MIN_DELAY },
+    { key: "optOut", label: "Honour STOP replies automatically", on: s.optOut.enabled },
+  ];
+  const onCount = items.filter((i) => i.on).length;
+  return { on: onCount === items.length, onCount, total: items.length, items };
+}
+
+/** Switch every Safe mode protection on. Warm-up keeps its day count if it
+ *  was already running; limits the admin set lower than ours are kept. */
+export async function applySafeMode() {
+  const cur = getSettings();
+  return updateSettings({
+    safeModeVersion: SAFE_MODE_VERSION,
+    warmup: cur.warmup.enabled ? {} : { enabled: true, startLimit: 20, step: 10 },
+    safety: {
+      firstContact: { enabled: true, limit: Math.min(cur.safety.firstContact.limit, 40) },
+      optOutPause: { enabled: true, after: Math.min(cur.safety.optOutPause.after, 3) },
+    },
+    engagement: { skipIgnored: true },
+    window: { enabled: true, clientLocal: true },
+    restBreak: { enabled: true },
+    typing: { enabled: true },
+    optOut: { enabled: true },
+    minDelay: Math.max(cur.minDelay, SAFE_MIN_DELAY),
+    maxDelay: Math.max(cur.maxDelay, 30),
+  });
+}
+
+/** Once per install: an app that was running before Safe mode existed gets it
+ *  switched on at the next start. After that the admin's choices stand. */
+export async function applySafeModeOnce() {
+  if (getSettings().safeModeVersion >= SAFE_MODE_VERSION) return false;
+  await applySafeMode();
+  console.log("[safety] Safe mode switched on (first start with this version)");
+  return true;
 }

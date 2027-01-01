@@ -14,7 +14,7 @@ import * as C from "../data/contacts.js";
 import * as Camp from "../data/campaigns.js";
 import * as T from "../data/templates.js";
 import * as Inbox from "../data/inbox.js";
-import { getSettings, updateSettings, publicSettings, AI_MODELS, AI_TONES } from "../data/settings.js";
+import { getSettings, updateSettings, publicSettings, applySafeMode, safeModeStatus, AI_MODELS, AI_TONES } from "../data/settings.js";
 import * as Writer from "../ai/writer.js";
 import { startJob, jobStatus, cancelJob, campaignContacts } from "../ai/jobs.js";
 import { loadDrafts, setDraft, removeDraft, messageHash } from "../data/aiDrafts.js";
@@ -126,6 +126,8 @@ api.get("/status", (_req, res) => {
     hotWaiting: dataState.ready ? leadBoard({ limit: 0 }).counts.hotWaiting : 0,
     runner: { activeId: runner.activeId, waiting: runner.waiting },
     sentToday: dataState.ready ? getDay(todayKey()).sent : 0,
+    // First messages to new clients today, against Safe mode's separate cap.
+    firstContactsToday: dataState.ready ? getDay(todayKey()).firstContacts : 0,
     // Today's real cap: lower than the setting while warm-up is on.
     dailyLimit: settings ? dailyCap(settings).limit : null,
     warmupDay: settings ? dailyCap(settings).day : null,
@@ -392,6 +394,12 @@ api.post("/conversations/:key/send", express.json(), h(async (req) => {
 // The Sarvam key is never sent back — see publicSettings().
 api.get("/settings", h(() => publicSettings()));
 api.put("/settings", express.json(), h(async (req) => publicSettings(await updateSettings(req.body ?? {}))));
+/* Safe mode: which protections are on, and one button to switch them all on. */
+api.get("/settings/safe-mode", h(() => safeModeStatus()));
+api.post("/settings/safe-mode", h(async () => {
+  await applySafeMode();
+  return { settings: publicSettings(), safeMode: safeModeStatus() };
+}));
 
 /* ── AI writer ───────────────────────────────────────────────────────── */
 

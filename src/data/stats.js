@@ -19,6 +19,9 @@ export function getDay(key) {
     failed: d?.failed ?? 0,
     inbound: d?.inbound ?? 0,
     newContacts: d?.newContacts ?? 0,
+    /* First campaign messages to people who had never chatted with us —
+       Safe mode caps these separately (settings.safety.firstContact). */
+    firstContacts: d?.firstContacts ?? 0,
     aiRequests: d?.aiRequests ?? 0,
     aiTokens: d?.aiTokens ?? 0,
   };
